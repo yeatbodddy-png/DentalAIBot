@@ -78,6 +78,16 @@ _WHISPER_HALLUCINATIONS = (
 )
 
 
+def _is_admin(chat_id: int) -> bool:
+    return chat_id in ADMIN_IDS
+
+
+def _admin_keyboard() -> ReplyKeyboardMarkup:
+    kb = ReplyKeyboardMarkup(resize_keyboard=True, row_width=1)
+    kb.add(KeyboardButton("📋 Панель /admin"))
+    return kb
+
+
 def _check_rate_limit(chat_id: int) -> bool:
     """Возвращает True, если пользователь укладывается в лимит запросов в минуту."""
     if chat_id in ADMIN_IDS:
@@ -192,6 +202,17 @@ async def build_doctors_keyboard(chat_id: int, page: int = 1, limit: int = DOCTO
 @bot.message_handler(commands=["start"])
 async def handle_start(message):
     chat_id = message.chat.id
+    if _is_admin(chat_id):
+        user_modes.pop(chat_id, None)
+        await bot.send_message(
+            chat_id,
+            "🔐 <b>Режим администратора клиники.</b>\n\nЧат с ИИ и меню пациента здесь отключены. Используйте команду /admin или кнопку ниже.",
+            parse_mode="HTML",
+            reply_markup=_admin_keyboard(),
+        )
+        await handle_admin_panel(message)
+        return
+
     user_modes[chat_id] = None
     await log_analytics_event(chat_id, "bot_start")
 
@@ -207,9 +228,30 @@ async def handle_start(message):
     await bot.send_message(chat_id, welcome_text, parse_mode="HTML", reply_markup=get_keyboard())
 
 
+@bot.message_handler(func=lambda msg: _is_admin(msg.chat.id) and msg.text == "📋 Панель /admin")
+async def handle_admin_quick_button(message):
+    await handle_admin_panel(message)
+
+
+@bot.message_handler(
+    func=lambda msg: _is_admin(msg.chat.id) and msg.text not in {"/admin", "📋 Панель /admin"},
+    content_types=["text", "voice"],
+)
+async def handle_admin_only_mode(message):
+    await bot.reply_to(
+        message,
+        "ℹ️ Для работы с записями и аналитикой используйте команду /admin или кнопку «📋 Панель /admin».",
+        reply_markup=_admin_keyboard(),
+    )
+
+
 @bot.message_handler(commands=["reset"])
 async def handle_reset(message):
     chat_id = message.chat.id
+    if _is_admin(chat_id):
+        await bot.reply_to(message, "ℹ️ Режим диалога с ИИ для администратора отключён. Используйте /admin.", reply_markup=_admin_keyboard())
+        return
+
     current_mode = user_modes.get(chat_id, "👩‍⚕️ Администратор")
 
     if chat_id in user_histories and current_mode in user_histories[chat_id]:
@@ -226,7 +268,7 @@ async def handle_reset(message):
 async def handle_admin_panel(message):
     chat_id = message.chat.id
 
-    if chat_id not in ADMIN_IDS:
+    if not _is_admin(chat_id):
         await bot.reply_to(message, "⛔ У вас нет доступа к панели администратора.")
         return
 
@@ -304,7 +346,7 @@ def _analytics_period_kb(selected_days: int | None) -> InlineKeyboardMarkup:
 
 @bot.callback_query_handler(func=lambda call: call.data == "adm_analytics" or call.data.startswith("adm_stats_"))
 async def callback_admin_analytics(call):
-    if call.message.chat.id not in ADMIN_IDS:
+    if not _is_admin(call.message.chat.id):
         await bot.answer_callback_query(call.id, "⛔ Недостаточно прав.", show_alert=True)
         return
 
@@ -338,7 +380,7 @@ async def callback_admin_analytics(call):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("adm_csv_"))
 async def callback_admin_csv_export(call):
-    if call.message.chat.id not in ADMIN_IDS:
+    if not _is_admin(call.message.chat.id):
         await bot.answer_callback_query(call.id, "⛔ Недостаточно прав.", show_alert=True)
         return
 
@@ -360,6 +402,10 @@ async def callback_admin_csv_export(call):
 @bot.message_handler(func=lambda msg: msg.text in ["👩‍⚕️ Администратор", "🦷 Врач-консультант"])
 async def handle_mode_switch(message):
     chat_id = message.chat.id
+    if _is_admin(chat_id):
+        await handle_admin_panel(message)
+        return
+
     user_modes[chat_id] = message.text
 
     menu_markup = ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
@@ -802,11 +848,14 @@ async def callback_triage_notes(call):
 @bot.message_handler(
     content_types=["contact", "text"],
     func=lambda msg: (
-        msg.content_type == "contact"
-        or (
-            msg.chat.id in appointments_storage
-            and "doctor" in appointments_storage[msg.chat.id]
-            and "time" in appointments_storage[msg.chat.id]
+        not _is_admin(msg.chat.id)
+        and (
+            msg.content_type == "contact"
+            or (
+                msg.chat.id in appointments_storage
+                and "doctor" in appointments_storage[msg.chat.id]
+                and "time" in appointments_storage[msg.chat.id]
+            )
         )
     )
 )
@@ -947,7 +996,7 @@ async def callback_back_to_docs(call):
 async def callback_admin_cancel(call):
     admin_chat_id = call.message.chat.id
 
-    if admin_chat_id not in ADMIN_IDS:
+    if not _is_admin(admin_chat_id):
         await bot.answer_callback_query(call.id, "⛔ Недостаточно прав.", show_alert=True)
         return
 
@@ -991,6 +1040,9 @@ async def callback_admin_cancel(call):
 
 @bot.message_handler(content_types=["voice"])
 async def handle_voice(message):
+    if _is_admin(message.chat.id):
+        await handle_admin_only_mode(message)
+        return
     if not await check_mode_selected(message):
         return
 
@@ -1068,7 +1120,7 @@ async def handle_voice(message):
 
 
 @bot.message_handler(
-    func=lambda msg: msg.text not in MENU_BUTTONS,
+    func=lambda msg: not _is_admin(msg.chat.id) and msg.text not in MENU_BUTTONS,
     content_types=["text"]
 )
 async def handle_text(message):
