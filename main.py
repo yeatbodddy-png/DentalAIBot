@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from config import bot, ADMIN_IDS, CLINIC_CITY, CLINIC_ADDRESS
 from ai_service import MODELS, initialize_ai_models, warmup_ai_services
 from utils import now_almaty_naive
-from crm_service import close_crm_session
+from crm_service import init_schedule_backend, close_crm_session
 import handlers  # noqa: F401
 from telebot.types import BotCommand
 from database import (
@@ -87,6 +87,8 @@ async def reminder_24h_worker():
 async def main():
     await initialize_ai_models()
     await init_db()
+    await init_schedule_backend()
+    print("✅ Расписание и локальная БД инициализированы")
 
     if not is_encryption_key_configured():
         print("⚠️ ВНИМАНИЕ: DB_ENCRYPTION_KEY не зафиксирован в .env — при перезапуске сменится ключ шифрования БД!")

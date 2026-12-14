@@ -5,6 +5,7 @@ import re
 import time
 import tempfile
 from datetime import timedelta
+from schedule_handlers import open_specialist_picker, _schedule_sessions
 from config import (
     bot,
     client,
@@ -36,6 +37,7 @@ from analytics_service import (
     export_owner_csv_report,
 )
 from crm_service import (
+    is_local_schedule_mode,
     fetch_doctors_from_crm,
     fetch_available_slots_from_crm,
     sync_create_booking_in_crm,
@@ -104,6 +106,10 @@ def _check_rate_limit(chat_id: int) -> bool:
 
 def _slot_to_almaty_dt(time_slot: str) -> str | None:
     try:
+        if " " in time_slot:
+            datetime_part = time_slot.strip()
+            if len(datetime_part) >= 16:
+                return datetime_part[:16]
         hour, minute = map(int, time_slot.split(":"))
         now = now_almaty_naive()
         target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
@@ -275,6 +281,7 @@ async def handle_admin_panel(message):
     active_bookings = await get_all_bookings()
 
     markup = InlineKeyboardMarkup(row_width=1)
+    markup.add(InlineKeyboardButton("🗓 Слоты (7 дней / живая запись)", callback_data="adm_slots_week"))
     markup.add(InlineKeyboardButton("📊 Аналитика и CSV-отчёт", callback_data="adm_analytics"))
 
     if not active_bookings:
@@ -305,6 +312,16 @@ async def handle_admin_panel(message):
         markup.add(InlineKeyboardButton(btn_text, callback_data=f"adm_cancel_{booking_id}"))
 
     await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "adm_slots_week")
+async def callback_admin_slots_week(call):
+    chat_id = call.message.chat.id
+    if not _is_admin(chat_id):
+        await bot.answer_callback_query(call.id, "⛔ Недостаточно прав.", show_alert=True)
+        return
+    await bot.answer_callback_query(call.id)
+    await open_specialist_picker(chat_id, mode="admin", page=1)
 
 
 def _format_owner_report(stats: dict) -> str:
@@ -642,8 +659,81 @@ async def handle_book_start(message):
         return
 
     await log_analytics_event(chat_id, "booking_started")
+    if is_local_schedule_mode():
+        await open_specialist_picker(chat_id, mode="client", page=1)
+        return
+
     text, markup = await build_doctors_keyboard(chat_id=chat_id, page=1, limit=DOCTORS_PER_PAGE)
     await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda call: call.data and call.data.startswith("cli_book|"))
+async def callback_client_week_slot_selected(call):
+    chat_id = call.message.chat.id
+    if not _check_rate_limit(chat_id):
+        await bot.answer_callback_query(call.id, "⏳ Слишком много запросов. Подождите минуту.", show_alert=True)
+        return
+
+    parts = call.data.split("|")
+    if len(parts) != 4:
+        await bot.answer_callback_query(call.id, "⚠️ Некорректный слот.", show_alert=True)
+        return
+
+    _, spec_id_str, day_str, t_str = parts
+    try:
+        spec_id = int(spec_id_str)
+    except ValueError:
+        await bot.answer_callback_query(call.id, "⚠️ Ошибка специалиста.", show_alert=True)
+        return
+
+    slot_dt_str = f"{day_str} {t_str}"
+    spec_name = _schedule_sessions.get(chat_id, {}).get("spec_name") or f"Специалист #{spec_id}"
+
+    existing_user_bookings = await get_user_bookings(chat_id)
+    already_booked_by_user = any(
+        b[1] == spec_name and (b[2] == slot_dt_str or b[3] == slot_dt_str)
+        for b in existing_user_bookings
+    )
+    if already_booked_by_user or await is_slot_booked(spec_name, slot_dt_str):
+        await bot.answer_callback_query(call.id, "⚠️ Этот слот уже занят или вы уже записаны на него.", show_alert=True)
+        return
+
+    appointments_storage[chat_id] = {
+        "doctor": spec_name,
+        "doctor_id": spec_id,
+        "time": slot_dt_str,
+        "appointment_dt": slot_dt_str,
+        "step": "triage_reason",
+    }
+    await log_analytics_event(chat_id, "slot_selected", meta=f"{spec_name} {slot_dt_str}")
+
+    triage_kb = InlineKeyboardMarkup(row_width=1)
+    triage_kb.add(
+        InlineKeyboardButton("🚨 Острая боль / срочно", callback_data="triage_reason_Острая боль"),
+        InlineKeyboardButton("🦷 Лечение / плановый осмотр", callback_data="triage_reason_Плановый осмотр/лечение"),
+        InlineKeyboardButton("💬 Консультация / смета", callback_data="triage_reason_Консультация"),
+    )
+
+    try:
+        await bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=call.message.message_id,
+            text=(
+                f"✅ Вы выбрали: <b>{spec_name}</b> на <b>{slot_dt_str}</b>.\n\n"
+                "<b>Шаг 1 из 2 (короткий анамнез):</b> какая цель визита?"
+            ),
+            parse_mode="HTML",
+            reply_markup=triage_kb,
+        )
+    except Exception:
+        await bot.send_message(
+            chat_id,
+            f"✅ Вы выбрали: <b>{spec_name}</b> на <b>{slot_dt_str}</b>.\n\n"
+            "<b>Шаг 1 из 2 (короткий анамнез):</b> какая цель визита?",
+            parse_mode="HTML",
+            reply_markup=triage_kb,
+        )
+    await bot.answer_callback_query(call.id)
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("docs_page_"))
@@ -879,7 +969,8 @@ async def handle_booking_step_input(message):
 
     doc_name = state["doctor"]
     time_slot = state["time"]
-    appointment_dt = state.get("appointment_dt")
+    doctor_id = state.get("doctor_id")
+    appointment_dt = state.get("appointment_dt") or _slot_to_almaty_dt(time_slot)
     anamnesis_summary = state.get("anamnesis", "Не указан")
 
     if message.contact:
@@ -894,8 +985,13 @@ async def handle_booking_step_input(message):
     user_fullname = user.first_name or "Без имени"
     user_display = f"{user_fullname} (@{user.username})" if user.username else f"{user_fullname} (ID: {user.id})"
 
-    if await is_slot_booked(doc_name, time_slot):
-        await bot.reply_to(message, "⚠️ К сожалению, это время только что занял другой пациент. Нажмите «📅 Записаться» заново.")
+    existing_user_bookings = await get_user_bookings(chat_id)
+    already_booked_by_user = any(
+        b[1] == doc_name and (b[2] == time_slot or b[3] == time_slot)
+        for b in existing_user_bookings
+    )
+    if already_booked_by_user or await is_slot_booked(doc_name, time_slot):
+        await bot.reply_to(message, "⚠️ К сожалению, это время уже занято или вы уже записаны на него. Нажмите «📅 Записаться» заново.")
         appointments_storage.pop(chat_id, None)
         return
 
@@ -913,25 +1009,44 @@ async def handle_booking_step_input(message):
         appointments_storage.pop(chat_id, None)
         return
 
+    if is_local_schedule_mode() and doctor_id is not None:
+        try:
+            await admin_block_walkin_slot(
+                specialist_id=int(doctor_id),
+                slot_start=time_slot,
+                note=f"Онлайн: {user_display}",
+            )
+        except Exception as e:
+            print(f"⚠️ Не удалось заблокировать слот {time_slot} в локальном расписании: {e}")
+
     await log_analytics_event(chat_id, "booking_completed", meta=doc_name)
 
     crm_res = await sync_create_booking_in_crm({
         "booking_id": booking_id,
         "user_id": chat_id,
+        "client_chat_id": chat_id,
+        "doctor_id": doctor_id,
         "patient": user_display,
+        "client_name": user_display,
         "phone": phone,
+        "client_phone": phone,
         "doctor": doc_name,
         "time": time_slot,
         "anamnesis": anamnesis_summary,
+        "note": anamnesis_summary,
     })
     if crm_res.get("conflict"):
         await release_slot_and_mark_status(booking_id, new_status="cancelled")
-        await bot.reply_to(message, "⚠️ В расписании 1С этот слот уже заняли. Выберите другое время через «📅 Записаться».")
+        await bot.reply_to(
+            message,
+            "⚠️ Этот слот только что заняли. Выберите другое время через «📅 Записаться».",
+        )
         appointments_storage.pop(chat_id, None)
         return
 
     if not crm_res.get("ok"):
-        print(f"⚠️ Запись #{booking_id} ({doc_name}, {time_slot}, тел. {mask_phone(phone)}) сохранена локально, 1С не подтвердила.")
+        print(
+            f"⚠️ Запись #{booking_id} ({doc_name}, {time_slot}, тел. {mask_phone(phone)}) сохранена локально, расписание не подтвердило.")
 
     appointments_storage.pop(chat_id, None)
 

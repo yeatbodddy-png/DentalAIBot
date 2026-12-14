@@ -3,6 +3,7 @@ import time
 from config import bot, client, MODES, user_histories, user_modes, OPS_ALERT_CHAT_ID, CLINIC_PHONE
 from rag_service import init_vector_db, search_knowledge
 from utils import now_almaty
+from dental_data import build_amenities_prompt_block
 
 _vector_db_initialized = False
 _warmup_done = False
@@ -143,8 +144,11 @@ async def ask_ai(chat_id, user_text):
         if relevant_context else ""
     )
 
+    amenities_block = build_amenities_prompt_block()
+
     enhanced_system_prompt = (
         f"{system_prompt}{rag_block}\n\n"
+        f"{amenities_block}\n\n"
         f"🕒 ТЕКУЩЕЕ ВРЕМЯ В АЛМАТЫ (GMT+5 / Asia/Almaty): {almaty_now_str}. "
         "Если пациент спрашивает о текущем времени или дате, опирайся строго на это время по Алматы.\n"
         "🛑 Напоминание: отвечай тепло, чётко и по делу (без лишней воды), всегда дописывай мысль до конца "
